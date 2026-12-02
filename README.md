@@ -1,9 +1,8 @@
-<!-- LOGO BLOCK: parent/website build replaces assets/logo.svg with the
-     verified cursive logo asset from acreetionos.org before publication.
-     The reference below is a placeholder drop-in point — do not ship a
-     substitute logo. -->
+<!-- LOGO: Natalie's cursive signature from acreetionos.org (logo.webp),
+     original colors kept (white cursive, black, greys) with the red nebula
+     glow recolored to purple, per her direction. -->
 <p align="center">
-  <img src="assets/logo.svg" alt="Acreetionious" width="480">
+  <img src="assets/logo-signature.png" alt="Acreetionious — Natalie's cursive signature logo" width="320">
 </p>
 
 <h1 align="center">Acreetionious</h1>
