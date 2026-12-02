@@ -27,14 +27,29 @@ The Invidious stack this replaces (measured on the production server):
 | postgres:14-alpine | ~25 MB |
 | **Total** | **~315 MB** |
 
-Acreetionious: **one binary, idle RSS under 20 MB (measured locally: 17,412 KB), near-zero idle CPU**, hard-capped at 64 MB by its systemd
-unit. That is the design goal of ~1/100th the practical footprint:
-no Postgres, no companion, no runtime but the binary itself.
+Acreetionious: **one binary, no Postgres, no companion, no runtime
+but the binary itself**, hard-capped at 64 MB by its systemd unit.
 
-Measured locally (this repo's build, idle, `ps -o rss=`): see the
-release notes / deployment report for the current number; the binary
-is 6.0 MB on disk, and idle RSS was measured at 17,412 KB (~17 MB)
-locally after live search/watch traffic.
+**Production numbers (measured on usiso, 2026-12-02):** Acreetionious
+went live at [invidious.acreetionos.org](https://invidious.acreetionos.org)
+on 2026-12-02 at ~02:08 PT, replacing the Invidious stack above. The
+old containers were stopped (not deleted — rollback is kept, and the
+nginx vhosts are backed up on the server).
+
+| State | Memory |
+|---|---|
+| At service start (idle) | ~2.4 MB |
+| After real search + watch + cache traffic (`MemoryCurrent`) | ~42 MB |
+| Peak (`MemoryPeak`) | ~44 MB |
+| Hard cap (systemd `MemoryMax`) | 64 MB |
+| Local dev measurement, idle after live traffic | 17,412 KB (~17 MB) |
+| Binary on disk | 6.0 MB |
+
+Honest framing: that is roughly **1/8 to 1/18 of the old stack's
+~315 MB**, depending on load — not 1/100 as a measured fact. ~1/100
+was the design target that drove the architecture (one binary, no
+database, no companion), and the production gap is stated here as
+measured, not as hoped.
 
 ## How it works
 

@@ -36,10 +36,11 @@ Deliverables:
       verified live with real results and a real googlevideo stream
 - [x] `/proxy` Range streaming fallback
 - [x] Unit tests for parsers + cache; `go vet` clean
-- [ ] Deploy to usiso, nginx `proxy_pass` → `127.0.0.1:3031`
-      (maintainer step at publication)
-- [ ] Production verification: search + watch a real video end-to-end
+- [x] Deploy to usiso, nginx `proxy_pass` → `127.0.0.1:3031`
+      (done 2026-12-02 ~02:08 PT; old compose stopped-not-deleted)
+- [x] Production verification: search + watch a real video end-to-end
       on the server, measure RSS under the systemd unit
+      (~42 MB after real traffic, peak ~44 MB, cap 64 MB)
 
 ### Sprint 2 — Cache dispose/reuse polish (M2)
 Deliverables:
