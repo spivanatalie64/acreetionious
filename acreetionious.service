@@ -15,10 +15,35 @@ Environment=PORT=3031
 CacheDirectory=acreetionious
 Environment=CACHE_DIR=/var/cache/acreetionious
 Environment=GOMEMLIMIT=48MiB
+# Deno + bgutil script caches live inside the CacheDirectory so the
+# yt-dlp PO-token tier works for this home-less service user
+# (see docs/PO_TOKEN.md). Harmless when yt-dlp/Deno are absent.
+Environment=DENO_DIR=/var/cache/acreetionious/deno
+Environment=XDG_CACHE_HOME=/var/cache/acreetionious
+# --- yt-dlp tier + bgutil PO Token provider (all optional) ---
+# Install with tools/install-pot.sh, then uncomment and adjust:
+#Environment=YTDLP_PATH=/usr/local/bin/yt-dlp
+#Environment=YTDLP_PLUGIN_DIR=/opt/bgutil-ytdlp-pot-provider/plugins
+#Environment=POT_SCRIPT_PATH=/opt/bgutil-ytdlp-pot-provider/server
+#Environment=DENO_PATH=/usr/local/bin/deno
 Restart=always
 RestartSec=3
-MemoryMax=64M
-CPUQuota=50%
+# Memory: the Go process itself idles at ~2.4 MB and sat at ~42 MB
+# under real search+watch+cache traffic on usiso. The ceiling is NOT
+# for the Go process — it exists so transient extraction children
+# (Python yt-dlp, ~50-70 MB RSS before it even starts work, plus a
+# Deno bgutil script spawn during PO generation) are not SIGKILLed
+# mid-extraction. At the old MemoryMax=64M, in-service yt-dlp
+# attempts died with "signal: killed" after 11-28s — before the
+# 30s per-attempt timeout could fire, with the cgroup pressed
+# against the cap: cgroup OOM, not a timeout. MemoryHigh is the
+# soft reclaim line; MemoryMax is the hard ceiling for bursts.
+MemoryHigh=128M
+MemoryMax=512M
+# CPU: ~0 at idle. 200% only bounds extraction bursts (Deno PO
+# generation is CPU-heavy for a few seconds and must fit inside
+# the provider plugin's own 20s script timeout on a loaded box).
+CPUQuota=200%
 # Hardening (kept compatible with outbound HTTPS + local cache writes)
 NoNewPrivileges=true
 PrivateTmp=true

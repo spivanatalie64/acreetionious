@@ -1,3 +1,4 @@
 /acreetionious
 *.test
 /tools/yt-dlp
+/tools/pot/

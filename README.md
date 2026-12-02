@@ -28,7 +28,13 @@ The Invidious stack this replaces (measured on the production server):
 | **Total** | **~315 MB** |
 
 Acreetionious: **one binary, no Postgres, no companion, no runtime
-but the binary itself**, hard-capped at 64 MB by its systemd unit.
+but the binary itself**. The Go process typically uses single-digit
+MB at idle and ~42 MB under real traffic; its systemd unit sets a
+512 MB *ceiling* (`MemoryMax`, soft line `MemoryHigh` 128 MB) that
+exists only so transient extraction children (yt-dlp, and Deno
+during PO-token generation) are never killed mid-extraction — the
+typical process size and the burst ceiling are different numbers,
+and both are stated below.
 
 **Production numbers (measured on usiso, 2026-12-02):** Acreetionious
 went live at [invidious.acreetionos.org](https://invidious.acreetionos.org)
@@ -41,7 +47,8 @@ nginx vhosts are backed up on the server).
 | At service start (idle) | ~2.4 MB |
 | After real search + watch + cache traffic (`MemoryCurrent`) | ~42 MB |
 | Peak (`MemoryPeak`) | ~44 MB |
-| Hard cap (systemd `MemoryMax`) | 64 MB |
+| Unit soft line (`MemoryHigh`) | 128 MB |
+| Unit hard ceiling (`MemoryMax`) — for extraction-child bursts, not the Go process | 512 MB |
 | Local dev measurement, idle after live traffic | 17,412 KB (~17 MB) |
 | Binary on disk | 6.0 MB |
 
@@ -80,7 +87,9 @@ without an account should play.** Resolution happens in three tiers:
 2. **yt-dlp backstop** (the extraction engine): if the chain returns
    nothing playable — or only adaptive formats when a muxed file
    exists — Acreetionious execs `yt-dlp -j` on demand (no daemon,
-   30s hard timeout per attempt), rotating yt-dlp's own player
+   30s hard timeout per attempt; 120s for web-family attempts when
+   the PO provider is configured, to fit cold token generation),
+   rotating yt-dlp's own player
    clients (default → android → ios → web → tv) before giving up.
    The result is parsed into the same structs as tier 1, successful
    extractions are cached in memory for 10 minutes, and the
@@ -89,6 +98,17 @@ without an account should play.** Resolution happens in three tiers:
    alongside the service (e.g. `/usr/local/bin/yt-dlp`, the official
    standalone binary), or set `YTDLP_PATH` to its location. It is
    never bundled into the Go binary.
+   **PO tokens (optional):** with the bgutil PO Token provider
+   installed (`tools/install-pot.sh`; script mode under Deno, no
+   persistent server), every yt-dlp call can generate proof-of-origin
+   tokens on demand — set `YTDLP_PLUGIN_DIR`, `POT_SCRIPT_PATH`,
+   and `DENO_PATH` (see `docs/PO_TOKEN.md`). Deno also powers
+   yt-dlp's built-in JS-challenge solver. Honest scope, measured on
+   a bot-walled IP and stated in full in `docs/PO_TOKEN.md`: PO
+   removes token gating, but it does **not** bypass an IP-level
+   `LOGIN_REQUIRED` bot wall (the provider's own docs say cookies
+   are additionally needed there); on such an IP, success still
+   fluctuates per client/video/minute.
 3. **Public Invidious API (third tier, OFF by default):** with
    `ACREETIONIOUS_FALLBACK_API=1`, a video both tiers failed on is
    requested from a public Invidious instance's `/api/v1/videos/:id`

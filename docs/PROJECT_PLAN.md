@@ -67,6 +67,10 @@ Deliverables:
 
 ## Working rules
 - Every PR: tests pass, RSS impact stated, no secrets (see PR template).
-- Resource budget is a feature: idle RSS < 20 MB, `MemoryMax=64M`.
-  A change that breaks the budget does not merge.
+- Resource budget is a feature: the Go process idles at < 20 MB RSS.
+  The unit ceiling (`MemoryHigh=128M` / `MemoryMax=512M`) is burst
+  headroom for transient yt-dlp/Deno extraction children only — a
+  change that grows the *Go process's* typical footprint does not
+  merge. (Updated 2026-12-02: at the original `MemoryMax=64M`,
+  in-service yt-dlp children were cgroup-OOM-killed mid-extraction.)
 - Honest failures over fake data, always.
