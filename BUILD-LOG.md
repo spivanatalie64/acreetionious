@@ -35,3 +35,5 @@ WATCH-TEST 100342 acreetionious-propagation-check
 - 02:06 — lockupViewModel parser added; channel/playlist browse switched to WEB client. One build break (parser inserted into the player related-videos walk) found and fixed. Tests pass, vet clean, rebuilt.
 - 02:06 — Live re-verify: /channel/UCSJ4gkVC6NrvII8umztf0Ow (Lofi Girl) now returns 30 real video cards. /playlist returns real first-page items (pagination = filed issue #8). /api/v1/videos/<id> returns real 51 KB JSON.
 - 02:07 — Final local measurements: binary 6.0 MB static; idle RSS 17,412 KB (~17 MB) after live traffic; baseline it replaces is ~315 MB RSS total.
+- 02:07 — Secret scrub done: no passwords/tokens/server config in repo (only the public Innertube web key that ships in every youtube.com page, commented as such). git init + initial commit 5aeb99e (local only, no push — push goes via the PC route at publication). Binary is gitignored.
+- 02:08 — Build complete. Local test server stopped. Parent handles: GitHub repo creation/push, logo.svg drop-in replacement, usiso deployment + production verification.
