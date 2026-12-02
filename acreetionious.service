@@ -1,0 +1,33 @@
+[Unit]
+Description=Acreetionious - lightweight YouTube front-end (Invidious replacement)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=acreetionious
+Group=acreetionious
+WorkingDirectory=/opt/acreetionious
+ExecStart=/opt/acreetionious/acreetionious
+Environment=PORT=3031
+# Cache: systemd creates /var/cache/acreetionious (CacheDirectory) and it is
+# the only writable path the service needs besides its binary directory.
+CacheDirectory=acreetionious
+Environment=CACHE_DIR=/var/cache/acreetionious
+Environment=GOMEMLIMIT=48MiB
+Restart=always
+RestartSec=3
+MemoryMax=64M
+CPUQuota=50%
+# Hardening (kept compatible with outbound HTTPS + local cache writes)
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/cache/acreetionious
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

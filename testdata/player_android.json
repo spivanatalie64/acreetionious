@@ -1,0 +1,8 @@
+{"playabilityStatus":{"status":"OK","playableInEmbed":true},
+"videoDetails":{"videoId":"testvideo01","title":"Test Song","lengthSeconds":"213","channelId":"UCtestchannel123","shortDescription":"A description\nsecond line","author":"Test Channel","viewCount":"1234567"},
+"streamingData":{"expiresInSeconds":"21540",
+"formats":[{"itag":18,"url":"https://rr1---sn-example.googlevideo.com/videoplayback?expire=999&id=test","mimeType":"video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"","qualityLabel":"360p","quality":"medium","bitrate":512000,"width":640,"height":360,"contentLength":"12345678"}],
+"adaptiveFormats":[
+{"itag":137,"url":"https://rr1---sn-example.googlevideo.com/videoplayback?expire=999&id=v137","mimeType":"video/mp4; codecs=\"avc1.640028\"","qualityLabel":"1080p","bitrate":2500000,"width":1920,"height":1080},
+{"itag":140,"url":"https://rr1---sn-example.googlevideo.com/videoplayback?expire=999&id=a140","mimeType":"audio/mp4; codecs=\"mp4a.40.2\"","audioQuality":"AUDIO_QUALITY_MEDIUM","bitrate":128000}
+]}}

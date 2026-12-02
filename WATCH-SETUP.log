@@ -1,0 +1,8 @@
+[2026-12-02 10:03:12 UTC] sync loop starting (pid 14002); src=/home/hatch/workspace/acreetionious/BUILD-LOG.md load_max=10
+[2026-12-02 10:03:15 UTC] PC push ok (cycle 1, hash 382af6c7)
+[2026-12-02 10:03:48 UTC] PC push ok (cycle 3, hash 80179d74)
+[2026-12-02 10:04:05 UTC] PC push ok (cycle 4, hash b25eb692)
+[2026-12-02 10:04:12 UTC] SERVER leg WAITING: load1=15.95 > 10 (cycle 4); skipped per load guard
+[2026-12-02 10:05:00 UTC] PC push ok (cycle 7, hash 1670446e)
+[2026-12-02 10:05:17 UTC] PC push ok (cycle 8, hash 8944299a)
+[2026-12-02 10:05:21 UTC] SERVER leg WAITING: load1=13.66 > 10 (cycle 8); skipped per load guard
