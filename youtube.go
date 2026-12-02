@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -56,6 +57,10 @@ type VideoDetails struct {
 	Formats     []Format // muxed (audio+video)
 	Adaptive    []Format
 	Related     []Video
+	// Source records which engine/client produced this result, e.g.
+	// "innertube:ANDROID", "ytdlp:android", "invidious-fallback".
+	// Used for per-request logging/diagnosis; not part of the API shape.
+	Source string `json:"-"`
 }
 
 // --- generic JSON helpers ---
@@ -185,7 +190,6 @@ func videoFromRenderer(vr map[string]interface{}) (Video, bool) {
 	}
 	return v, true
 }
-
 
 func videoFromLockup(m map[string]interface{}) (Video, bool) {
 	id, _ := m["contentId"].(string)
@@ -368,7 +372,7 @@ func ParsePlayerResponse(data []byte) (*VideoDetails, error) {
 					d.Related = append(d.Related, v)
 				}
 			}
-		if vr, ok := m["compactVideoRenderer"].(map[string]interface{}); ok {
+			if vr, ok := m["compactVideoRenderer"].(map[string]interface{}); ok {
 				if v, ok := videoFromRenderer(vr); ok && !seen[v.ID] {
 					seen[v.ID] = true
 					d.Related = append(d.Related, v)
@@ -446,6 +450,13 @@ var playerClients = []ytClient{
 	{"ANDROID", map[string]interface{}{"clientName": "ANDROID", "clientVersion": "20.10.38", "androidSdkVersion": 30, "osName": "Android", "osVersion": "11", "hl": "en", "gl": "US"}, "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip"},
 	{"ANDROID_VR", map[string]interface{}{"clientName": "ANDROID_VR", "clientVersion": "1.65.10", "deviceMake": "Oculus", "deviceModel": "Quest 3", "androidSdkVersion": 32, "osName": "Android", "osVersion": "12L", "hl": "en", "gl": "US"}, "Mozilla/5.0 (Linux; Android 12L; Quest 3)"},
 	{"IOS", map[string]interface{}{"clientName": "IOS", "clientVersion": "20.10.4", "deviceMake": "Apple", "deviceModel": "iPhone16,2", "osName": "iPhone", "osVersion": "17.5.1.21F90", "hl": "en", "gl": "US"}, "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X)"},
+	// VISIONOS: added 2026-12-02 on harness evidence — it was the only
+	// candidate client (of ANDROID_TESTSUITE/IOS_19/MWEB/WEB_SAFARI/
+	// WEB_CREATOR/TVHTML5_SIMPLY_EMBEDDED/VISIONOS) that returned an OK
+	// playability class with formats where the WEB-family clients failed
+	// (dQw4w9WgXcQ). The others won zero videos in the harness and were
+	// deliberately NOT added. See tools/harness.py.
+	{"VISIONOS", map[string]interface{}{"clientName": "VISIONOS", "clientVersion": "1.02", "deviceMake": "Apple", "deviceModel": "Apple Vision Pro", "osName": "visionOS", "osVersion": "1.2.24", "hl": "en", "gl": "US"}, "Mozilla/5.0 (Apple Vision Pro; visionOS 1.2) AppleWebKit/605.1.15"},
 	{"WEB", map[string]interface{}{"clientName": "WEB", "clientVersion": "2.20240111.09.00", "hl": "en", "gl": "US"}, ""},
 	{"TVHTML5", map[string]interface{}{"clientName": "TVHTML5", "clientVersion": "7.20230405.08.01", "hl": "en", "gl": "US"}, ""},
 	{"WEB_EMBEDDED_PLAYER", map[string]interface{}{"clientName": "WEB_EMBEDDED_PLAYER", "clientVersion": "1.20240724.00.00", "hl": "en", "gl": "US"}, ""},
@@ -490,6 +501,29 @@ func Search(ctx context.Context, q string) ([]Video, error) {
 	return nil, fmt.Errorf("no results from any client (upstream may be blocking): %v", lastErr)
 }
 
+// playabilityOf extracts just the playability status/reason from a raw
+// player response, for logging. Never fails the request by itself.
+func playabilityOf(data []byte) (status, reason string) {
+	var pr struct {
+		PlayabilityStatus struct {
+			Status string `json:"status"`
+			Reason string `json:"reason"`
+		} `json:"playabilityStatus"`
+	}
+	if err := json.Unmarshal(data, &pr); err != nil {
+		return "UNPARSEABLE", err.Error()
+	}
+	return pr.PlayabilityStatus.Status, pr.PlayabilityStatus.Reason
+}
+
+// GetVideo resolves a video through three tiers, in order:
+//  1. the Innertube client chain (fast, no exec),
+//  2. yt-dlp as extraction backstop (see ytdlp.go),
+//  3. a public Invidious instance API — ONLY if ACREETIONIOUS_FALLBACK_API
+//     is enabled (default OFF, see fallback.go).
+//
+// Every client attempt is logged with its raw playability status so a
+// failure is diagnosable from server logs alone.
 func GetVideo(ctx context.Context, id string) (*VideoDetails, error) {
 	var lastErr error
 	for _, c := range playerClients {
@@ -502,19 +536,54 @@ func GetVideo(ctx context.Context, id string) (*VideoDetails, error) {
 		}
 		data, err := innertubePostUA(ctx, "player", body, c.UA)
 		if err != nil {
+			log.Printf("player id=%s client=%s transport-error: %v", id, c.Name, err)
 			lastErr = err
 			continue
 		}
+		status, reason := playabilityOf(data)
 		d, err := ParsePlayerResponse(data)
 		if err != nil {
+			// ALL non-OK shapes continue the chain: UNPLAYABLE, ERROR,
+			// LOGIN_REQUIRED (incl. bot checks), age-gate statuses, ...
+			log.Printf("player id=%s client=%s status=%s reason=%q -> continue chain", id, c.Name, status, reason)
 			lastErr = err
 			continue
 		}
 		if d.BestMuxed() == nil && len(d.Adaptive) == 0 {
+			log.Printf("player id=%s client=%s status=%s but no formats with direct URLs -> continue chain", id, c.Name, status)
 			lastErr = fmt.Errorf("client %s: no playable formats (ciphered or PO-token gated)", c.Name)
 			continue
 		}
+		d.Source = "innertube:" + c.Name
+		if d.BestMuxed() == nil {
+			// Adaptive-only from Innertube: give yt-dlp one chance to
+			// find a muxed format before settling for adaptive.
+			if yd, yerr := getVideoViaYtdlp(id); yerr == nil && yd.BestMuxed() != nil {
+				log.Printf("player id=%s innertube adaptive-only; yt-dlp supplied muxed (source=%s)", id, yd.Source)
+				return yd, nil
+			}
+			log.Printf("player id=%s served adaptive-only via %s (yt-dlp muxed attempt failed or unavailable)", id, d.Source)
+		} else {
+			log.Printf("player id=%s served via %s status=%s muxed=%d adaptive=%d", id, d.Source, status, len(d.Formats), len(d.Adaptive))
+		}
 		return d, nil
+	}
+	log.Printf("player id=%s innertube chain exhausted: %v — trying yt-dlp backstop", id, lastErr)
+	if yd, yerr := getVideoViaYtdlp(id); yerr == nil {
+		log.Printf("player id=%s served via %s muxed=%d adaptive=%d", id, yd.Source, len(yd.Formats), len(yd.Adaptive))
+		return yd, nil
+	} else {
+		log.Printf("player id=%s yt-dlp backstop failed: %v", id, yerr)
+		lastErr = yerr
+	}
+	if fallbackEnabled() {
+		if fd, ferr := getVideoViaInvidious(id); ferr == nil {
+			log.Printf("player id=%s served via %s muxed=%d adaptive=%d", id, fd.Source, len(fd.Formats), len(fd.Adaptive))
+			return fd, nil
+		} else {
+			log.Printf("player id=%s invidious fallback failed: %v", id, ferr)
+			lastErr = ferr
+		}
 	}
 	return nil, lastErr
 }

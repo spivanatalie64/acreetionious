@@ -105,10 +105,11 @@ func formatDuration(sec int) string {
 }
 
 func cardHTML(v Video) string {
-	thumb := v.Thumbnail
-	if thumb == "" {
-		thumb = "https://i.ytimg.com/vi/" + v.ID + "/hqdefault.jpg"
-	}
+	// Thumbnails are ALWAYS same-origin (/thumb/<id>): browsers never
+	// load from third-party image hosts, so adblockers/tracking
+	// protection have nothing to block and no third party sees the
+	// request. The upstream thumbnail URL stays server-side only.
+	thumb := "/thumb/" + v.ID
 	meta := esc(v.Author)
 	if v.ViewCountText != "" {
 		meta += " &middot; " + esc(v.ViewCountText)
@@ -191,13 +192,15 @@ func handleWatch(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing v parameter", 400)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
 	defer cancel()
 	d, err := GetVideo(ctx, id)
 	if err != nil {
+		log.Printf("watch id=%s FAILED: %v", id, err)
 		errorPage(w, "Video unavailable", err.Error())
 		return
 	}
+	log.Printf("watch id=%s ok source=%s title=%q", id, d.Source, d.Title)
 	mux := d.BestMuxed()
 	var player string
 	if mux != nil && mux.URL != "" {
@@ -208,7 +211,7 @@ func handleWatch(w http.ResponseWriter, r *http.Request) {
 		// Fallback path: /proxy direct streaming (link offered below and
 		// used automatically by the page script if /cache errors).
 		playbackPath := "proxy-fallback"
-		playerSrc := "/proxy?url=" + url.QueryEscape(mux.URL)
+		playerSrc := "/p/" + tokenFor(mux.URL)
 		session := newSession()
 		cacheKeyVal := ""
 		if diskCache != nil {
@@ -220,7 +223,7 @@ func handleWatch(w http.ResponseWriter, r *http.Request) {
 				log.Printf("cache ensure failed, using proxy fallback: %v", err)
 			}
 		}
-		player = fmt.Sprintf(`<video controls preload="metadata" poster="https://i.ytimg.com/vi/%s/hqdefault.jpg" src="%s"></video><p style="color:var(--muted)">Playback path: %s</p>`, esc(id), esc(playerSrc), playbackPath)
+		player = fmt.Sprintf(`<video controls preload="metadata" poster="/thumb/%s" src="%s"></video><p style="color:var(--muted)">Playback path: %s</p>`, esc(id), esc(playerSrc), playbackPath)
 		if cacheKeyVal != "" {
 			player += fmt.Sprintf(`<script>
 (function(){var key=%q,session=%q;
@@ -235,7 +238,7 @@ window.addEventListener('beforeunload',dispose);
 		opts.WriteString(`<p style="color:var(--muted)">Playing muxed ` + esc(mux.QualityLabel) + ` ` + esc(mux.MimeType) + `. Other formats: `)
 		for _, f := range d.Formats {
 			if f.URL != "" {
-				opts.WriteString(fmt.Sprintf(`<a href="/proxy?url=%s">%s</a> `, url.QueryEscape(f.URL), esc(f.QualityLabel)))
+				opts.WriteString(fmt.Sprintf(`<a href="/p/%s">%s</a> `, tokenFor(f.URL), esc(f.QualityLabel)))
 			}
 		}
 		if len(d.Adaptive) > 0 {
@@ -246,7 +249,7 @@ window.addEventListener('beforeunload',dispose);
 					if label == "" {
 						label = f.AudioQuality
 					}
-					opts.WriteString(fmt.Sprintf(`<a href="/proxy?url=%s">%s %s</a> `, url.QueryEscape(f.URL), esc(label), esc(f.MimeType)))
+					opts.WriteString(fmt.Sprintf(`<a href="/p/%s">%s %s</a> `, tokenFor(f.URL), esc(label), esc(f.MimeType)))
 				}
 			}
 		}
@@ -262,7 +265,7 @@ window.addEventListener('beforeunload',dispose);
 			}
 		}
 		if best != nil {
-			player = fmt.Sprintf(`<video controls preload="metadata" src="/proxy?url=%s"></video><p class="error">Only adaptive formats were returned; this video track may have no audio in a plain &lt;video&gt; tag. Use an adaptive link below with a player that muxes audio+video.</p>`, url.QueryEscape(best.URL))
+			player = fmt.Sprintf(`<video controls preload="metadata" src="/p/%s"></video><p class="error">Only adaptive formats were returned; this video track may have no audio in a plain &lt;video&gt; tag. Use an adaptive link below with a player that muxes audio+video.</p>`, tokenFor(best.URL))
 		} else {
 			errorPage(w, "No playable format", "Upstream returned formats without direct URLs (ciphered / PO-token gated).")
 			return
@@ -416,7 +419,100 @@ func handleDispose(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(204)
 }
 
-// --- proxy ---
+// --- opaque token proxy ---
+//
+// Pages NEVER emit an upstream URL. Every stream/image target the
+// server obtained during extraction is stored in this in-memory map
+// under a random opaque token, and pages reference /p/<token> only.
+// Result: emitted HTML/URLs contain no upstream hostnames and no
+// filter-list bait strings ("videoplayback", hostnames, etc.), so
+// adblockers have nothing to match. Tokens expire after 2h (upstream
+// stream URLs expire on a similar horizon anyway).
+
+type tokenEntry struct {
+	url string
+	exp time.Time
+}
+
+var proxyTokens = struct {
+	sync.Mutex
+	m map[string]tokenEntry
+}{m: map[string]tokenEntry{}}
+
+const tokenTTL = 2 * time.Hour
+
+func tokenFor(rawurl string) string {
+	b := make([]byte, 12)
+	_, _ = rand.Read(b)
+	tok := hex.EncodeToString(b)
+	proxyTokens.Lock()
+	defer proxyTokens.Unlock()
+	if len(proxyTokens.m) > 1000 { // crude sweep of expired entries
+		now := time.Now()
+		for k, e := range proxyTokens.m {
+			if now.After(e.exp) {
+				delete(proxyTokens.m, k)
+			}
+		}
+	}
+	proxyTokens.m[tok] = tokenEntry{rawurl, time.Now().Add(tokenTTL)}
+	return tok
+}
+
+func tokenLookup(tok string) (string, bool) {
+	proxyTokens.Lock()
+	defer proxyTokens.Unlock()
+	e, ok := proxyTokens.m[tok]
+	if !ok || time.Now().After(e.exp) {
+		return "", false
+	}
+	return e.url, true
+}
+
+func serveUpstream(w http.ResponseWriter, r *http.Request, raw string) {
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	if rng := r.Header.Get("Range"); rng != "" {
+		req.Header.Set("Range", rng)
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36")
+	resp, err := downloadHTTPClient.Do(req)
+	if err != nil {
+		http.Error(w, "upstream: "+err.Error(), 502)
+		return
+	}
+	defer resp.Body.Close()
+	for _, h := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "Last-Modified", "ETag"} {
+		if v := resp.Header.Get(h); v != "" {
+			w.Header().Set(h, v)
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
+	io.Copy(w, resp.Body)
+}
+
+// handleTokenProxy serves /p/<token>. The target was stored by the
+// server itself during extraction, so no query-string URL and no
+// host allow-list check is needed here.
+func handleTokenProxy(w http.ResponseWriter, r *http.Request) {
+	tok := strings.TrimPrefix(r.URL.Path, "/p/")
+	tok = strings.Trim(tok, "/")
+	raw, ok := tokenLookup(tok)
+	if !ok {
+		http.Error(w, "link expired — reload the watch page", 404)
+		return
+	}
+	serveUpstream(w, r, raw)
+}
+
+// handleProxy is the legacy ?url= form. It is no longer emitted by any
+// page (kept only for old bookmarks/API clients) and stays restricted
+// to known media hosts.
 func handleProxy(w http.ResponseWriter, r *http.Request) {
 	raw := r.URL.Query().Get("url")
 	if raw == "" {
@@ -433,30 +529,99 @@ func handleProxy(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "host not allowed", 403)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
-	if err != nil {
-		http.Error(w, err.Error(), 500)
-		return
+	serveUpstream(w, r, raw)
+}
+
+// --- same-origin thumbnails ---
+//
+// /thumb/<videoId>: the server fetches the video's thumbnail from the
+// upstream image host (server-side only) and serves it same-origin
+// with long cache headers. Small in-memory LRU (per-process).
+
+type thumbEntry struct {
+	data []byte
+	ct   string
+	exp  time.Time
+}
+
+var thumbCache = struct {
+	sync.Mutex
+	m map[string]thumbEntry
+}{m: map[string]thumbEntry{}}
+
+const thumbCacheMax = 200
+
+func validVideoID(id string) bool {
+	if len(id) != 11 {
+		return false
 	}
-	if rng := r.Header.Get("Range"); rng != "" {
-		req.Header.Set("Range", rng)
-	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36")
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		http.Error(w, "upstream: "+err.Error(), 502)
-		return
-	}
-	defer resp.Body.Close()
-	for _, h := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "Last-Modified", "ETag"} {
-		if v := resp.Header.Get(h); v != "" {
-			w.Header().Set(h, v)
+	for _, c := range id {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+			return false
 		}
 	}
-	w.WriteHeader(resp.StatusCode)
-	io.Copy(w, resp.Body)
+	return true
+}
+
+func handleThumb(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimPrefix(r.URL.Path, "/thumb/")
+	id = strings.Trim(id, "/")
+	if !validVideoID(id) {
+		http.NotFound(w, r)
+		return
+	}
+	thumbCache.Lock()
+	if e, ok := thumbCache.m[id]; ok && time.Now().Before(e.exp) {
+		thumbCache.Unlock()
+		w.Header().Set("Content-Type", e.ct)
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		_, _ = w.Write(e.data)
+		return
+	}
+	thumbCache.Unlock()
+	var data []byte
+	ct := "image/jpeg"
+	found := false
+	for _, q := range []string{"hqdefault", "mqdefault"} {
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://i.ytimg.com/vi/"+id+"/"+q+".jpg", nil)
+		if err != nil {
+			cancel()
+			continue
+		}
+		req.Header.Set("User-Agent", "Acreetionious/1.0")
+		resp, err := httpClient.Do(req)
+		if err == nil && resp.StatusCode == 200 {
+			data, err = io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+			if ct2 := resp.Header.Get("Content-Type"); ct2 != "" {
+				ct = ct2
+			}
+			resp.Body.Close()
+			cancel()
+			if err == nil && len(data) > 0 {
+				found = true
+				break
+			}
+		} else {
+			if resp != nil {
+				resp.Body.Close()
+			}
+			cancel()
+		}
+	}
+	if !found {
+		http.Error(w, "thumbnail unavailable", 502)
+		return
+	}
+	thumbCache.Lock()
+	if len(thumbCache.m) >= thumbCacheMax {
+		thumbCache.m = map[string]thumbEntry{}
+	}
+	thumbCache.m[id] = thumbEntry{data, ct, time.Now().Add(time.Hour)}
+	thumbCache.Unlock()
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	_, _ = w.Write(data)
 }
 
 // --- API (Invidious-compatible subset) ---
@@ -498,20 +663,22 @@ func handleAPISearch(w http.ResponseWriter, r *http.Request) {
 
 func handleAPIVideo(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimPrefix(r.URL.Path, "/api/v1/videos/")
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
 	defer cancel()
 	d, err := GetVideo(ctx, id)
 	if err != nil {
+		log.Printf("api/videos id=%s FAILED: %v", id, err)
 		apiError(w, 502, err.Error())
 		return
 	}
+	log.Printf("api/videos id=%s ok source=%s title=%q", id, d.Source, d.Title)
 	formats := []map[string]interface{}{}
 	for _, f := range d.Formats {
-		formats = append(formats, map[string]interface{}{"itag": fmt.Sprint(f.Itag), "url": "/proxy?url=" + url.QueryEscape(f.URL), "type": f.MimeType, "qualityLabel": f.QualityLabel, "container": "mp4", "encoding": "", "resolution": f.QualityLabel, "size": f.ContentLen})
+		formats = append(formats, map[string]interface{}{"itag": fmt.Sprint(f.Itag), "url": "/p/" + tokenFor(f.URL), "type": f.MimeType, "qualityLabel": f.QualityLabel, "container": "mp4", "encoding": "", "resolution": f.QualityLabel, "size": f.ContentLen})
 	}
 	adaptive := []map[string]interface{}{}
 	for _, f := range d.Adaptive {
-		adaptive = append(adaptive, map[string]interface{}{"itag": fmt.Sprint(f.Itag), "url": "/proxy?url=" + url.QueryEscape(f.URL), "type": f.MimeType, "qualityLabel": f.QualityLabel, "container": "mp4", "encoding": "", "resolution": f.QualityLabel, "size": f.ContentLen, "bitrate": fmt.Sprint(f.Bitrate)})
+		adaptive = append(adaptive, map[string]interface{}{"itag": fmt.Sprint(f.Itag), "url": "/p/" + tokenFor(f.URL), "type": f.MimeType, "qualityLabel": f.QualityLabel, "container": "mp4", "encoding": "", "resolution": f.QualityLabel, "size": f.ContentLen, "bitrate": fmt.Sprint(f.Bitrate)})
 	}
 	writeJSON(w, map[string]interface{}{
 		"type": "video", "title": d.Title, "videoId": d.ID, "description": d.Description, "lengthSeconds": d.LengthSeconds,
@@ -582,6 +749,8 @@ func main() {
 	mux.HandleFunc("/playlist", handlePlaylist)
 	mux.HandleFunc("/preferences", handlePreferences)
 	mux.HandleFunc("/proxy", handleProxy)
+	mux.HandleFunc("/p/", handleTokenProxy)
+	mux.HandleFunc("/thumb/", handleThumb)
 	mux.HandleFunc("/api/v1/search", handleAPISearch)
 	mux.HandleFunc("/api/v1/videos/", handleAPIVideo)
 	mux.HandleFunc("/api/v1/channels/", handleAPIChannel)
