@@ -233,19 +233,115 @@ func parseYtdlpJSON(data []byte) (*VideoDetails, error) {
 	return d, nil
 }
 
-// ytdlpAttempts: default extractor first, then single-client rotations.
-var ytdlpAttempts = []struct {
-	Name string
-	Args []string
-}{
-	{"default", nil},
-	{"android", []string{"--extractor-args", "youtube:player_client=android"}},
-	{"ios", []string{"--extractor-args", "youtube:player_client=ios"}},
-	{"web", []string{"--extractor-args", "youtube:player_client=web"}},
-	{"tv", []string{"--extractor-args", "youtube:player_client=tv"}},
+// --- bgutil PO Token provider (optional, script mode) ---
+//
+// When configured, every yt-dlp invocation also loads the bgutil
+// PO Token provider plugin (Brainicism/bgutil-ytdlp-pot-provider) in
+// SCRIPT mode: no persistent server; yt-dlp spawns the provider's
+// generate_once.ts under Deno on demand when a client flow requests a
+// PO token, and the token is cached on disk by the script (TTL 6h).
+// Deno on PATH (or DENO_PATH) additionally enables yt-dlp's own
+// built-in JS-challenge solver (jsc:deno), which some clients need
+// for signature/nsig challenges.
+//
+// Configuration (all optional; absent = tier behaves as before and
+// logs once that PO is unavailable):
+//
+//	YTDLP_PLUGIN_DIR  dir containing bgutil-ytdlp-pot-provider.zip
+//	                  (passed to yt-dlp via --plugin-dirs)
+//	POT_SCRIPT_PATH   bgutil provider's `server` directory
+//	                  (passed as youtubepot-bgutilscript:server_home)
+//	DENO_PATH         explicit deno binary (passed via
+//	                  --js-runtimes deno:<path> so both the bgutil
+//	                  script provider and yt-dlp's jsc solver find it
+//	                  under systemd's minimal PATH)
+//
+// Honest scope (provider's own docs): a PO token does NOT bypass
+// IP-based login restrictions — on a bot-walled datacenter IP the
+// player stage can still return LOGIN_REQUIRED before any PO step is
+// reached, and the provider notes cookies are additionally needed
+// there. What PO does fix is token gating (GVS/player contexts) once
+// the player stage passes. See docs/PO_TOKEN.md for proof results.
+type potConfig struct {
+	PluginDir  string
+	ScriptPath string
+	DenoPath   string
 }
 
-const ytdlpAttemptTimeout = 30 * time.Second
+func (p potConfig) Enabled() bool { return p.PluginDir != "" && p.ScriptPath != "" }
+
+func loadPotConfig() potConfig {
+	return potConfig{
+		PluginDir:  os.Getenv("YTDLP_PLUGIN_DIR"),
+		ScriptPath: os.Getenv("POT_SCRIPT_PATH"),
+		DenoPath:   os.Getenv("DENO_PATH"),
+	}
+}
+
+var potLogOnce sync.Once
+
+func (p potConfig) logStatus() {
+	potLogOnce.Do(func() {
+		if p.Enabled() {
+			deno := p.DenoPath
+			if deno == "" {
+				deno, _ = exec.LookPath("deno")
+			}
+			node, _ := exec.LookPath("node")
+			log.Printf("ytdlp PO provider: bgutil script mode enabled (plugin dir %s, server_home %s, deno=%q node=%q)",
+				p.PluginDir, p.ScriptPath, deno, node)
+		} else {
+			log.Printf("ytdlp PO provider: UNAVAILABLE (YTDLP_PLUGIN_DIR/POT_SCRIPT_PATH unset) — bot-wall mitigation reduced to plain yt-dlp")
+		}
+	})
+}
+
+// ytdlpAttempt is one yt-dlp invocation shape: a player_client
+// extractor arg ("" = yt-dlp default client set) plus a wall-clock
+// timeout. PO attempts get a much longer timeout because a cold
+// bgutil script spawn (Deno startup + Botguard round) can take
+// well over the plain-attempt budget on a slow network path.
+type ytdlpAttempt struct {
+	Name      string
+	ClientArg string // value for youtube:player_client=, "" = default
+	Timeout   time.Duration
+}
+
+func ytdlpAttemptsFor(pot potConfig) []ytdlpAttempt {
+	const plain = 30 * time.Second
+	atts := []ytdlpAttempt{
+		{"default", "", plain},
+		{"android", "android", plain},
+		{"ios", "ios", plain},
+		{"web", "web", plain},
+		{"tv", "tv", plain},
+	}
+	if pot.Enabled() {
+		// Web-family flows are the ones that request bgutil GVS PO
+		// tokens; give them room for a cold script generation.
+		atts[3].Timeout = 120 * time.Second
+		atts = append(atts, ytdlpAttempt{"web-pot", "web_safari,mweb,web", 120 * time.Second})
+	}
+	return atts
+}
+
+// ytdlpArgs builds the full argv (after the binary) for one attempt.
+func ytdlpArgs(pot potConfig, att ytdlpAttempt, id string) []string {
+	args := []string{"-j", "--no-playlist", "--no-warnings"}
+	if pot.PluginDir != "" {
+		args = append(args, "--plugin-dirs", pot.PluginDir)
+	}
+	if pot.DenoPath != "" {
+		args = append(args, "--js-runtimes", "deno:"+pot.DenoPath)
+	}
+	if att.ClientArg != "" {
+		args = append(args, "--extractor-args", "youtube:player_client="+att.ClientArg)
+	}
+	if pot.ScriptPath != "" {
+		args = append(args, "--extractor-args", "youtubepot-bgutilscript:server_home="+pot.ScriptPath)
+	}
+	return append(args, "https://www.youtube.com/watch?v="+id)
+}
 
 func getVideoViaYtdlp(id string) (*VideoDetails, error) {
 	if d, ok := ytdlpCacheGet(id); ok {
@@ -256,13 +352,12 @@ func getVideoViaYtdlp(id string) (*VideoDetails, error) {
 	if _, err := exec.LookPath(bin); err != nil {
 		return nil, fmt.Errorf("yt-dlp not available at %q: %v", bin, err)
 	}
+	pot := loadPotConfig()
+	pot.logStatus()
 	var lastErr error
-	for _, att := range ytdlpAttempts {
-		ctx, cancel := context.WithTimeout(context.Background(), ytdlpAttemptTimeout)
-		args := []string{"-j", "--no-playlist", "--no-warnings"}
-		args = append(args, att.Args...)
-		args = append(args, "https://www.youtube.com/watch?v="+id)
-		cmd := exec.CommandContext(ctx, bin, args...)
+	for _, att := range ytdlpAttemptsFor(pot) {
+		ctx, cancel := context.WithTimeout(context.Background(), att.Timeout)
+		cmd := exec.CommandContext(ctx, bin, ytdlpArgs(pot, att, id)...)
 		var stdout, stderr strings.Builder
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
