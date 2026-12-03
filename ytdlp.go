@@ -328,6 +328,11 @@ func ytdlpAttemptsFor(pot potConfig) []ytdlpAttempt {
 // ytdlpArgs builds the full argv (after the binary) for one attempt.
 func ytdlpArgs(pot potConfig, att ytdlpAttempt, id string) []string {
 	args := []string{"-j", "--no-playlist", "--no-warnings"}
+	if p := upstreamProxy(); p != "" {
+		// Same fail-closed proxy as the Go side (proxy.go): when the
+		// VPN proxy is down, yt-dlp fails instead of egressing direct.
+		args = append(args, "--proxy", p)
+	}
 	if pot.PluginDir != "" {
 		args = append(args, "--plugin-dirs", pot.PluginDir)
 	}
