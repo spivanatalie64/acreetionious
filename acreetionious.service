@@ -1,7 +1,10 @@
 [Unit]
 Description=Acreetionious - lightweight YouTube front-end (Invidious replacement)
-After=network-online.target
+After=network-online.target acreetionious-vpn.service
 Wants=network-online.target
+# VPN stack is wanted, not required: if it is down, upstream requests
+# fail closed at the dead SOCKS endpoint rather than egressing direct.
+Wants=acreetionious-vpn.service
 
 [Service]
 Type=simple
@@ -26,6 +29,18 @@ Environment=XDG_CACHE_HOME=/var/cache/acreetionious
 #Environment=YTDLP_PLUGIN_DIR=/opt/bgutil-ytdlp-pot-provider/plugins
 #Environment=POT_SCRIPT_PATH=/opt/bgutil-ytdlp-pot-provider/server
 #Environment=DENO_PATH=/usr/local/bin/deno
+# --- VPN egress (Riseup, via acreetionious-vpn.service) ---
+# ALL upstream traffic (Innertube, downloads, thumbnails, fallback API
+# and the yt-dlp tier) goes through the SOCKS5 endpoint that lives in
+# the acreetionious-vpn network namespace (deploy/acreetionious-vpn-up.sh).
+# ACREETIONIOUS_PROXY is read by the binary itself (fail-closed: the
+# proxy is baked into the transports, never ProxyFromEnvironment);
+# the generic *_PROXY vars additionally cover env-honoring children
+# (Deno's fetch during PO generation).
+Environment=ACREETIONIOUS_PROXY=socks5://10.99.0.2:1080
+Environment=HTTPS_PROXY=socks5://10.99.0.2:1080
+Environment=HTTP_PROXY=socks5://10.99.0.2:1080
+Environment=NO_PROXY=localhost,127.0.0.1
 Restart=always
 RestartSec=3
 # Memory: the Go process itself idles at ~2.4 MB and sat at ~42 MB
