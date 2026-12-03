@@ -28,7 +28,13 @@ The Invidious stack this replaces (measured on the production server):
 | **Total** | **~315 MB** |
 
 Acreetionious: **one binary, no Postgres, no companion, no runtime
-but the binary itself**, hard-capped at 64 MB by its systemd unit.
+but the binary itself**. The Go process typically uses single-digit
+MB at idle and ~42 MB under real traffic; its systemd unit sets a
+512 MB *ceiling* (`MemoryMax`, soft line `MemoryHigh` 128 MB) that
+exists only so transient extraction children (yt-dlp, and Deno
+during PO-token generation) are never killed mid-extraction — the
+typical process size and the burst ceiling are different numbers,
+and both are stated below.
 
 **Production numbers (measured on usiso, 2026-12-02):** Acreetionious
 went live at [invidious.acreetionos.org](https://invidious.acreetionos.org)
@@ -41,7 +47,8 @@ nginx vhosts are backed up on the server).
 | At service start (idle) | ~2.4 MB |
 | After real search + watch + cache traffic (`MemoryCurrent`) | ~42 MB |
 | Peak (`MemoryPeak`) | ~44 MB |
-| Hard cap (systemd `MemoryMax`) | 64 MB |
+| Unit soft line (`MemoryHigh`) | 128 MB |
+| Unit hard ceiling (`MemoryMax`) — for extraction-child bursts, not the Go process | 512 MB |
 | Local dev measurement, idle after live traffic | 17,412 KB (~17 MB) |
 | Binary on disk | 6.0 MB |
 
@@ -64,8 +71,86 @@ measured, not as hoped.
   - Older client versions (ANDROID/IOS 19.x) are rejected by YouTube
     with `400 Precondition check failed`; WEB/TVHTML5 player calls
     currently return `UNPLAYABLE`. The chain exists for exactly this.
-- **No placeholders.** If every client fails, pages say so honestly
+- **No placeholders.** If every tier fails, pages say so honestly
   with the upstream error — results are never faked.
+
+### Playback tiers: "any video will run"
+
+The design goal is universality: **any video YouTube serves publicly
+without an account should play.** Resolution happens in three tiers:
+
+1. **Innertube client chain** (fast, in-process): ANDROID 20.10.38 →
+   ANDROID_VR → IOS 20.10.4 → VISIONOS → WEB → TVHTML5 →
+   WEB_EMBEDDED_PLAYER. Every non-OK playability shape (UNPLAYABLE,
+   ERROR, LOGIN_REQUIRED, age-gate…) continues the chain, and every
+   attempt is logged with its raw status/reason.
+2. **yt-dlp backstop** (the extraction engine): if the chain returns
+   nothing playable — or only adaptive formats when a muxed file
+   exists — Acreetionious execs `yt-dlp -j` on demand (no daemon,
+   30s hard timeout per attempt; 120s for web-family attempts when
+   the PO provider is configured, to fit cold token generation),
+   rotating yt-dlp's own player
+   clients (default → android → ios → web → tv) before giving up.
+   The result is parsed into the same structs as tier 1, successful
+   extractions are cached in memory for 10 minutes, and the
+   download-to-cache → play → dispose machinery takes over unchanged.
+   **yt-dlp is a server-side runtime dependency**: install it
+   alongside the service (e.g. `/usr/local/bin/yt-dlp`, the official
+   standalone binary), or set `YTDLP_PATH` to its location. It is
+   never bundled into the Go binary.
+   **PO tokens (optional):** with the bgutil PO Token provider
+   installed (`tools/install-pot.sh`; script mode under Deno, no
+   persistent server), every yt-dlp call can generate proof-of-origin
+   tokens on demand — set `YTDLP_PLUGIN_DIR`, `POT_SCRIPT_PATH`,
+   and `DENO_PATH` (see `docs/PO_TOKEN.md`). Deno also powers
+   yt-dlp's built-in JS-challenge solver. Honest scope, measured on
+   a bot-walled IP and stated in full in `docs/PO_TOKEN.md`: PO
+   removes token gating, but it does **not** bypass an IP-level
+   `LOGIN_REQUIRED` bot wall (the provider's own docs say cookies
+   are additionally needed there); on such an IP, success still
+   fluctuates per client/video/minute.
+3. **Public Invidious API (third tier, OFF by default):** with
+   `ACREETIONIOUS_FALLBACK_API=1`, a video both tiers failed on is
+   requested from a public Invidious instance's `/api/v1/videos/:id`
+   (`ACREETIONIOUS_FALLBACK_INSTANCE`, default `https://yewtu.be`)
+   and its format streams are used through the same cache/proxy
+   machinery. Tradeoff: that instance sees the video ID and this
+   server's IP, its reliability/logging are outside our control, and
+   its URLs expire — which is why it is flagged, off by default, and
+   last. It is **not** set in the shipped systemd unit.
+
+**The honest boundary of "any video":** members-only, paid, private,
+and login-required (including age-gated) content cannot play anywhere
+without that account — no cookies are used, by design. When a video
+falls in one of those classes, the error page names the class
+(age-gate, login-required, private, paid/members-only, or a YouTube
+bot check) taken from the extractor's own error, instead of a generic
+"unavailable".
+
+### Adblocker-proof by design
+
+An Acreetionious page makes **zero third-party requests** and
+contains **zero filter-bait strings**, so common filter lists
+(EasyList / uBlock defaults) have nothing to match:
+
+- Video plays from same-origin cache URLs; direct-stream fallback
+  links are **opaque token URLs** (`/p/<random-token>`) — the real
+  upstream URL is stored server-side only and never appears in HTML,
+  so strings filter lists match on (upstream media hostnames,
+  `videoplayback`, …) never occur in any emitted page or URL.
+- Thumbnails are served same-origin from **`/thumb/<videoId>`** (the
+  server fetches them from the upstream image host; browsers never
+  contact it), with long cache headers and a small in-memory cache.
+- CSS/JS are inline; no webfonts, no CDN, no embeds, no analytics.
+- No URL path or query segment uses bait words (ad, track, pixel,
+  analytics, …).
+- The JSON API (`/api/v1/…`) is a data API, not a page load: its
+  fields may carry canonical metadata for Invidious compatibility,
+  but the HTML UI never loads anything from those fields — every
+  resource a browser fetches for a page is same-origin.
+- Verified by `tools/check_same_origin.py` (audits the request URLs
+  of home/search/watch/channel pages) and by a Go test asserting no
+  banned hostname/bait strings appear in rendered templates.
 
 ### Playback: download-to-cache, play locally, dispose on leave
 
@@ -94,9 +179,10 @@ measured, not as hoped.
    viewer). Fallback: a sweeper deletes unreferenced files **10
    minutes after last access**, in case the beacon is lost.
 5. **Fallback:** if the cache download fails (e.g. upstream blocks
-   the stream URL), the watch page falls back to the direct
-   **`/proxy`** streaming endpoint, which forwards Range requests to
-   googlevideo server-side. The watch page labels which path is in use.
+   the stream URL), the watch page falls back to direct streaming via
+   an opaque **`/p/<token>`** URL (the legacy `/proxy?url=` form is
+   kept for old clients only and is no longer emitted by pages). The
+   watch page labels which path is in use.
 6. Cache limits: **2 GB max with LRU eviction, max 3 concurrent
    downloads**, stale `.part` files cleaned on service start.
    Cache hits/misses/evictions are in `/api/v1/stats` and the logs.
@@ -113,7 +199,9 @@ measured, not as hoped.
 | `/preferences` | Preferences stub (no account DB — settings are session/URL only) |
 | `/cache/<key>` | Cached playback file, Range-capable |
 | `/api/dispose?key=&session=` | Dispose-on-leave beacon endpoint |
-| `/proxy?url=` | Direct googlevideo streaming fallback (allow-listed hosts only) |
+| `/p/<token>` | Opaque token stream URL (direct-stream fallback; target stored server-side) |
+| `/thumb/<videoId>` | Same-origin thumbnail proxy (server-side fetch, in-memory cache) |
+| `/proxy?url=` | Legacy direct streaming fallback (allow-listed hosts only; no longer emitted by pages) |
 | `/api/v1/search`, `/api/v1/videos/:id`, `/api/v1/channels/:id`, `/api/v1/playlists/:id`, `/api/v1/stats` | Invidious-compatible JSON (subset, same field names) |
 
 ## Build & run
@@ -125,8 +213,23 @@ go test ./...
 ```
 
 Environment: `PORT` (default `3031`, binds `127.0.0.1` only),
-`CACHE_DIR` (default `/var/cache/acreetionious`), plus the standard
-`GOMEMLIMIT` if you set it (the systemd unit sets 48 MiB).
+`CACHE_DIR` (default `/var/cache/acreetionious`), `YTDLP_PATH`
+(yt-dlp binary for the tier-2 backstop; default: `yt-dlp` from
+PATH), `ACREETIONIOUS_FALLBACK_API` (tier-3 Invidious API fallback;
+unset/OFF by default), `ACREETIONIOUS_FALLBACK_INSTANCE` (default
+`https://yewtu.be`), plus the standard `GOMEMLIMIT` if you set it
+(the systemd unit sets 48 MiB).
+
+Runtime dependency for tier 2: **yt-dlp** — install the official
+standalone binary on the server, e.g.
+`sudo curl -L https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp && sudo chmod +x /usr/local/bin/yt-dlp`.
+Without it, tier 1 still works and tier 2 is skipped with a log line.
+
+Per-request diagnosis: the server log records every player attempt
+(`player id=… client=… status=… reason=…`), which tier served each
+watch/API request (`watch id=… ok source=innertube:ANDROID` /
+`source=ytdlp:android` / `source=invidious-fallback`), and every
+failure with its classification.
 
 ## Deploy notes
 
@@ -140,13 +243,16 @@ Environment: `PORT` (default `3031`, binds `127.0.0.1` only),
 
 ## Known limitations
 
-- **PO tokens / companion:** YouTube increasingly gates some videos
-  behind PO (proof-of-origin) tokens and signature deciphering, which
-  is what invidious-companion exists for. Acreetionious has no
-  companion: videos whose formats come back ciphered or PO-gated from
-  every client will show an honest "unavailable" error instead of
-  playing. The muxed 360p format from the ANDROID client is the most
-  resilient path and covers most public videos.
+- **PO tokens / bot checks:** YouTube increasingly gates playback
+  behind PO (proof-of-origin) tokens, signature deciphering, and
+  IP-based bot checks. Acreetionious has no companion; instead the
+  yt-dlp backstop (tier 2) absorbs most of this, because yt-dlp
+  tracks YouTube's changes upstream. What still cannot play: videos
+  behind an account wall (members/paid/private/age-gated — named as
+  such on the error page), and anything YouTube refuses to serve to
+  the server's IP at all (a bot-walled datacenter IP will see
+  login-required bot-check errors across every tier; the fix there
+  is the IP, not the code).
 - Adaptive formats are separate audio/video streams; the plain
   `<video>` player uses the muxed format. Adaptive URLs are exposed
   on the watch page and via the API for players that mux client-side.

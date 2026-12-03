@@ -1,0 +1,15 @@
+[Unit]
+Description=Acreetionious VPN namespace (Riseup OpenVPN + SOCKS endpoint, acreetionious-only)
+After=network-online.target
+Wants=network-online.target
+Before=acreetionious.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/acreetionious-vpn-up.sh
+Restart=always
+RestartSec=10
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target
