@@ -152,7 +152,10 @@ contains **zero filter-bait strings**, so common filter lists
 - Thumbnails are served same-origin from **`/thumb/<videoId>`** (the
   server fetches them from the upstream image host; browsers never
   contact it), with long cache headers and a small in-memory cache.
-- CSS/JS are inline; no webfonts, no CDN, no embeds, no analytics.
+- CSS/JS are inline; no webfonts, no CDN, no analytics. The only
+  third-party embed is the opt-in click-to-load YouTube fallback on a
+  failed watch page (see "Client-side playback fallback") — nothing is
+  requested from Google until the visitor clicks it.
 - No URL path or query segment uses bait words (ad, track, pixel,
   analytics, …).
 - The JSON API (`/api/v1/…`) is a data API, not a page load: its
@@ -198,13 +201,65 @@ contains **zero filter-bait strings**, so common filter lists
    downloads**, stale `.part` files cleaned on service start.
    Cache hits/misses/evictions are in `/api/v1/stats` and the logs.
 
+### Client-side playback fallback (bot-walled videos)
+
+When the server cannot extract a video — YouTube's IP-level login/bot
+wall (`LOGIN_REQUIRED`, "Sign in to confirm you're not a bot" on every
+Innertube and yt-dlp client) or no playable formats — `/watch` still
+renders a watch-shaped page: same-origin `/thumb/<id>`, title/author
+from YouTube's public oEmbed endpoint (not gated by the player login
+wall), the honest error, and three user-click ways to play over the
+visitor's own connection:
+
+- **Play in MPV** — `mpv://watch?v=<id>` (optional `&t=<seconds>`).
+  Needs a per-machine handler for `x-scheme-handler/mpv`; MPV's
+  built-in yt-dlp hook then streams from youtube.com using the client's
+  IP. Handler recipe (Linux desktop):
+
+  ```sh
+  mkdir -p ~/.local/bin ~/.local/share/applications
+  cat > ~/.local/bin/mpv-open <<'SH'
+  #!/usr/bin/env bash
+  set -euo pipefail
+  uri="${1:?usage: mpv-open mpv://watch?v=<id>[&t=<sec>]}"
+  rest="${uri#mpv://}"
+  case "$rest" in watch\?*) qs="${rest#watch\?}" ;; *\?*) qs="${rest#*\?}" ;; *) qs="v=$rest" ;; esac
+  id=""; t=""
+  IFS='&' read -r -a parts <<< "$qs"
+  for kv in "${parts[@]}"; do case "$kv" in v=*) id="${kv#v=}" ;; t=*) t="${kv#t=}" ;; esac; done
+  [[ "$id" =~ ^[A-Za-z0-9_-]{11}$ ]] || { echo "mpv-open: bad video id" >&2; exit 2; }
+  args=(); [[ "$t" =~ ^[0-9]+$ ]] && args+=("--start=$t")
+  exec mpv "${args[@]}" "https://www.youtube.com/watch?v=$id"
+  SH
+  chmod +x ~/.local/bin/mpv-open
+  printf '[Desktop Entry]\nType=Application\nName=MPV (Invidious)\nExec=%s/.local/bin/mpv-open %%u\nMimeType=x-scheme-handler/mpv;\nNoDisplay=true\nTerminal=false\n' "$HOME" \
+    > ~/.local/share/applications/mpv-ytdl.desktop
+  xdg-mime default mpv-ytdl.desktop x-scheme-handler/mpv
+  ```
+
+- **Open on YouTube** — `/out?v=<id>` redirects (302) to the canonical
+  watch URL, keeping emitted HTML same-origin with no filter-bait
+  strings; the browser contacts YouTube only on the click.
+- **Load YouTube embed** — a click-to-load `<iframe>` from
+  `youtube-nocookie.com/embed/<id>`; nothing is requested from Google
+  until the visitor clicks (which of course sends their IP/cookies
+  there). Requires the page's CSP `frame-src` to allow
+  `https://www.youtube.com https://www.youtube-nocookie.com`; the
+  deployed zone-wide Cloudflare CSP currently does not, so this one
+  needs that rule fixed to render. The MPV link needs no CSP change.
+
+Successful watch pages also carry the `Play in MPV` / `Open on YouTube`
+links under the player. All three only ever fire on a user click; the
+server extraction tiers and `/api/v1` responses are unchanged.
+
 ## Routes
 
 | Route | What |
 |---|---|
 | `/` | Home: search + live trending picks (honest error if upstream blocks) |
 | `/search?q=` | Real search results grid: thumbnail, title, channel, views, length |
-| `/watch?v=` | HTML5 player (cache path, `/proxy` fallback), title, channel, description, related |
+| `/watch?v=` | HTML5 player (cache path, `/proxy` fallback), title, channel, description, related; client-side MPV/YouTube fallback when server extraction fails |
+| `/out?v=` | Same-origin click-through redirect to the canonical YouTube watch URL (client playback fallback) |
 | `/channel/UC…`, `/channel/@handle` | Channel pages |
 | `/playlist?list=` | Playlist pages |
 | `/preferences` | Preferences stub (no account DB — settings are session/URL only) |
