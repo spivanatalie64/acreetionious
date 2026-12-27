@@ -558,7 +558,7 @@ func GetVideo(ctx context.Context, id string) (*VideoDetails, error) {
 		if d.BestMuxed() == nil {
 			// Adaptive-only from Innertube: give yt-dlp one chance to
 			// find a muxed format before settling for adaptive.
-			if yd, yerr := getVideoViaYtdlp(id); yerr == nil && yd.BestMuxed() != nil {
+			if yd, yerr := getVideoViaYtdlp(ctx, id); yerr == nil && yd.BestMuxed() != nil {
 				log.Printf("player id=%s innertube adaptive-only; yt-dlp supplied muxed (source=%s)", id, yd.Source)
 				return yd, nil
 			}
@@ -569,7 +569,7 @@ func GetVideo(ctx context.Context, id string) (*VideoDetails, error) {
 		return d, nil
 	}
 	log.Printf("player id=%s innertube chain exhausted: %v — trying yt-dlp backstop", id, lastErr)
-	if yd, yerr := getVideoViaYtdlp(id); yerr == nil {
+	if yd, yerr := getVideoViaYtdlp(ctx, id); yerr == nil {
 		log.Printf("player id=%s served via %s muxed=%d adaptive=%d", id, yd.Source, len(yd.Formats), len(yd.Adaptive))
 		return yd, nil
 	} else {

@@ -759,6 +759,9 @@ func main() {
 	mux.HandleFunc("/cache/", handleCacheFile)
 	mux.HandleFunc("/api/dispose", handleDispose)
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
+	// Sweep per-attempt yt-dlp temp dirs left by a previously killed
+	// process (SIGKILL skips the defer that normally removes them).
+	cleanupYtdlpTmp()
 	cacheDir := os.Getenv("CACHE_DIR")
 	if cacheDir == "" {
 		cacheDir = "/var/cache/acreetionious"

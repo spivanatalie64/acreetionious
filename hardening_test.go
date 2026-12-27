@@ -61,12 +61,13 @@ func TestTokenProxyOpaque(t *testing.T) {
 func TestClassifyYtdlpError(t *testing.T) {
 	cases := map[string]VideoClass{
 		"ERROR: Sign in to confirm you’re not a bot. Use --cookies": ClassBotCheck,
-		"ERROR: Private video":                     ClassPrivate,
-		"ERROR: This video is age-restricted":      ClassAgeGate,
-		"ERROR: Join this channel to get access":   ClassPaid,
-		"ERROR: Please sign in":                    ClassLogin,
-		"ERROR: This video is no longer available": ClassUnavailable,
-		"ERROR: something else entirely":           ClassUnknown,
+		"ERROR: Private video":                         ClassPrivate,
+		"ERROR: This video is age-restricted":          ClassAgeGate,
+		"ERROR: Join this channel to get access":       ClassPaid,
+		"ERROR: Please sign in":                        ClassLogin,
+		"ERROR: This video is no longer available":     ClassUnavailable,
+		"ERROR: Unable to download webpage: timed out": ClassTimeout,
+		"ERROR: something else entirely":               ClassUnknown,
 	}
 	for in, want := range cases {
 		if got := classifyYtdlpError(in); got != want {

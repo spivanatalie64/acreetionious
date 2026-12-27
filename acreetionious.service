@@ -23,6 +23,13 @@ Environment=GOMEMLIMIT=48MiB
 # (see docs/PO_TOKEN.md). Harmless when yt-dlp/Deno are absent.
 Environment=DENO_DIR=/var/cache/acreetionious/deno
 Environment=XDG_CACHE_HOME=/var/cache/acreetionious
+# yt-dlp's official binary is a PyInstaller one-file build: it unpacks
+# _MEI* into $TMPDIR on every exec and leaves the tree behind when killed.
+# The service's PrivateTmp /tmp is tmpfs (cgroup shmem -> zram swap ->
+# charged back to this cgroup on swapoff -> memcg OOM). Keep TMPDIR on
+# the disk-backed cache dir; ytdlp.go overrides it per attempt with a
+# run-* dir and removes that dir after every attempt.
+Environment=TMPDIR=/var/cache/acreetionious/tmp
 # --- yt-dlp tier + bgutil PO Token provider (all optional) ---
 # Install with tools/install-pot.sh, then uncomment and adjust:
 #Environment=YTDLP_PATH=/usr/local/bin/yt-dlp
@@ -55,6 +62,17 @@ RestartSec=3
 # soft reclaim line; MemoryMax is the hard ceiling for bursts.
 MemoryHigh=128M
 MemoryMax=512M
+# Never let this cgroup's pages reach swap. clear-swap.timer swapoffs
+# zram0 hourly; any page of ours that was swapped out gets charged back
+# here during swap-in, instantly eating MemoryMax and taking a memcg OOM
+# (usiso 2026-12-27, 802 orphaned yt-dlp _MEI dirs in tmpfs). With
+# MemorySwapMax=0 there is nothing of ours in swap for swapoff to pull
+# back; if an extraction burst ever hits the ceiling, OOM stays inside
+# this cgroup instead of filling host swap.
+MemorySwapMax=0
+# A killed extraction child must not stop the whole front-end; main
+# process death still restarts via Restart=always.
+OOMPolicy=continue
 # CPU: ~0 at idle. 200% only bounds extraction bursts (Deno PO
 # generation is CPU-heavy for a few seconds and must fit inside
 # the provider plugin's own 20s script timeout on a loaded box).

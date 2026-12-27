@@ -3,13 +3,16 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -36,6 +39,7 @@ const (
 	ClassPrivate     VideoClass = "private"
 	ClassPaid        VideoClass = "paid / members-only"
 	ClassUnavailable VideoClass = "unavailable / removed"
+	ClassTimeout     VideoClass = "timeout (yt-dlp)"
 	ClassUnknown     VideoClass = "unavailable"
 )
 
@@ -64,6 +68,8 @@ func classifyYtdlpError(text string) VideoClass {
 		return ClassLogin
 	case strings.Contains(t, "no longer available") || strings.Contains(t, "removed") || strings.Contains(t, "account associated with this video has been terminated"):
 		return ClassUnavailable
+	case strings.Contains(t, "timed out") || strings.Contains(t, "timeout"):
+		return ClassTimeout
 	default:
 		return ClassUnknown
 	}
@@ -108,6 +114,13 @@ var ytdlpCache = struct {
 
 const ytdlpCacheTTL = 10 * time.Minute
 
+// A failed extraction is remembered for a couple of minutes. Health probes
+// (and impatient reloads) hit the same bot-walled video every few seconds;
+// without this the whole yt-dlp client rotation restarts right after the
+// previous attempt gets killed. Short enough that a transient wall clears
+// on its own, long enough to break the spawn loop.
+const ytdlpFailTTL = 2 * time.Minute
+
 func ytdlpCacheGet(id string) (*VideoDetails, bool) {
 	ytdlpCache.Lock()
 	defer ytdlpCache.Unlock()
@@ -125,6 +138,39 @@ func ytdlpCachePut(id string, d *VideoDetails) {
 		ytdlpCache.m = map[string]ytdlpCacheEntry{}
 	}
 	ytdlpCache.m[id] = ytdlpCacheEntry{d, time.Now().Add(ytdlpCacheTTL)}
+}
+
+// --- negative cache (completed failures only, short TTL) ---
+type ytdlpFailEntry struct {
+	err error
+	exp time.Time
+}
+
+var ytdlpFail = struct {
+	sync.Mutex
+	m map[string]ytdlpFailEntry
+}{m: map[string]ytdlpFailEntry{}}
+
+func ytdlpFailGet(id string) (error, bool) {
+	ytdlpFail.Lock()
+	defer ytdlpFail.Unlock()
+	e, ok := ytdlpFail.m[id]
+	if !ok || time.Now().After(e.exp) {
+		if ok {
+			delete(ytdlpFail.m, id)
+		}
+		return nil, false
+	}
+	return e.err, true
+}
+
+func ytdlpFailPut(id string, err error) {
+	ytdlpFail.Lock()
+	defer ytdlpFail.Unlock()
+	if len(ytdlpFail.m) > 200 {
+		ytdlpFail.m = map[string]ytdlpFailEntry{}
+	}
+	ytdlpFail.m[id] = ytdlpFailEntry{err: err, exp: time.Now().Add(ytdlpFailTTL)}
 }
 
 // ytdlpJSON is the subset of `yt-dlp -j` output we consume.
@@ -348,32 +394,236 @@ func ytdlpArgs(pot potConfig, att ytdlpAttempt, id string) []string {
 	return append(args, "https://www.youtube.com/watch?v="+id)
 }
 
-func getVideoViaYtdlp(id string) (*VideoDetails, error) {
+// --- bound yt-dlp children: temp files, process groups, concurrency ---
+//
+// Why: the official yt-dlp binary is a PyInstaller one-file build. Every
+// exec unpacks its _MEI* payload (tens of MB) into $TMPDIR and only
+// removes it on a clean exit; SIGKILL at the attempt timeout leaves it.
+// Under the unit's PrivateTmp=true that tree is tmpfs shmem, swapped into
+// zram and charged to the service cgroup. When clear-swap.timer runs
+// swapoff hourly, the swap-in charge hits MemoryMax and the kernel memcg
+// OOM killer kills yt-dlp / Deno / acreetionious (usiso 2026-12-27: 802
+// orphaned _MEI dirs, ~15 GB in private /tmp, NRestarts=45). So:
+//   - TMPDIR/TEMP/TMP for every attempt point at a per-attempt dir on
+//     the disk-backed cache dir, removed after the attempt in all cases.
+//   - each attempt is its own process group; cancel/timeout kills the
+//     group so Deno/ffmpeg children cannot outlive yt-dlp.
+//   - a semaphore caps concurrent chains, and one chain per video ID is
+//     shared by concurrent callers; failures get a short negative cache.
+
+const defaultYtdlpMaxConcurrent = 2
+
+// ytdlpMaxConcurrent reads YTDLP_MAX_CONCURRENT once for the semaphore.
+// Valid range 1..8: enough to saturate a small box, never enough to blow
+// the unit's MemoryMax=512M with PyInstaller + Deno children.
+func ytdlpMaxConcurrent() int {
+	if v := strings.TrimSpace(os.Getenv("YTDLP_MAX_CONCURRENT")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= 8 {
+			return n
+		}
+	}
+	return defaultYtdlpMaxConcurrent
+}
+
+var ytdlpSem = make(chan struct{}, ytdlpMaxConcurrent())
+
+type ytdlpCall struct {
+	done chan struct{}
+	d    *VideoDetails
+	err  error
+}
+
+var ytdlpInflight = struct {
+	sync.Mutex
+	m map[string]*ytdlpCall
+}{m: map[string]*ytdlpCall{}}
+
+// ytdlpTmpRoot is deliberately under CACHE_DIR (disk), not /tmp.
+func ytdlpTmpRoot() string {
+	cacheDir := os.Getenv("CACHE_DIR")
+	if cacheDir == "" {
+		cacheDir = "/var/cache/acreetionious"
+	}
+	return filepath.Join(cacheDir, "tmp")
+}
+
+// cleanupYtdlpTmp removes run-* dirs left by a previous process that was
+// killed before its own cleanup ran. Called once at startup while no
+// extraction is in flight; only touches the app-owned tmp root.
+func cleanupYtdlpTmp() {
+	entries, err := os.ReadDir(ytdlpTmpRoot())
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.IsDir() && strings.HasPrefix(e.Name(), "run-") {
+			_ = os.RemoveAll(filepath.Join(ytdlpTmpRoot(), e.Name()))
+		}
+	}
+}
+
+func ytdlpNewTmpDir() (string, error) {
+	root := ytdlpTmpRoot()
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return "", err
+	}
+	return os.MkdirTemp(root, "run-")
+}
+
+// setEnvKV replaces key in a copy of environ. It must replace rather than
+// append: libc getenv returns the first match, and systemd may already
+// have set TMPDIR for the service.
+func setEnvKV(environ []string, key, value string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(environ)+1)
+	for _, kv := range environ {
+		if !strings.HasPrefix(kv, prefix) {
+			out = append(out, kv)
+		}
+	}
+	return append(out, prefix+value)
+}
+
+func ytdlpCommand(ctx context.Context, bin string, args []string, tmpDir string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, bin, args...)
+	env := os.Environ()
+	for _, k := range []string{"TMPDIR", "TEMP", "TMP"} {
+		env = setEnvKV(env, k, tmpDir)
+	}
+	cmd.Env = env
+	// Setpgid makes the child the leader of a new process group; killing
+	// -pid then takes its children (Deno from the PO provider, ffmpeg)
+	// with it. Without this only yt-dlp died and the children kept
+	// running and holding cgroup memory.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+			return err
+		}
+		return nil
+	}
+	// A grandchild that escaped the group must not wedge cmd.Run on its
+	// inherited stdout/stderr forever after the context fires.
+	cmd.WaitDelay = 5 * time.Second
+	return cmd
+}
+
+// cacheYtdlpFailure decides whether a failed extraction may be remembered.
+// A caller disconnect (context.Canceled) says nothing about upstream, so
+// it is not cached; deadlines and upstream failures are.
+func cacheYtdlpFailure(ctx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || ctx.Err() == context.Canceled {
+		return false
+	}
+	return true
+}
+
+func getVideoViaYtdlp(ctx context.Context, id string) (*VideoDetails, error) {
 	if d, ok := ytdlpCacheGet(id); ok {
 		log.Printf("ytdlp id=%s extraction cache hit (source=%s)", id, d.Source)
 		return d, nil
+	}
+	if err, ok := ytdlpFailGet(id); ok {
+		log.Printf("ytdlp id=%s negative cache hit: %v", id, err)
+		return nil, err
 	}
 	bin := ytdlpPath()
 	if _, err := exec.LookPath(bin); err != nil {
 		return nil, fmt.Errorf("yt-dlp not available at %q: %v", bin, err)
 	}
+
+	// Share one in-flight extraction per video ID. Concurrent watch/API
+	// requests for the same bot-walled ID must not each start a rotation.
+	ytdlpInflight.Lock()
+	if c, ok := ytdlpInflight.m[id]; ok {
+		ytdlpInflight.Unlock()
+		select {
+		case <-c.done:
+			return c.d, c.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	c := &ytdlpCall{done: make(chan struct{})}
+	ytdlpInflight.m[id] = c
+	ytdlpInflight.Unlock()
+	defer func() {
+		ytdlpInflight.Lock()
+		delete(ytdlpInflight.m, id)
+		ytdlpInflight.Unlock()
+		close(c.done)
+	}()
+
+	d, err := runYtdlpChain(ctx, bin, id)
+	if err == nil {
+		ytdlpCachePut(id, d)
+	} else if cacheYtdlpFailure(ctx, err) {
+		ytdlpFailPut(id, err)
+	}
+	c.d, c.err = d, err
+	return d, err
+}
+
+// runYtdlpChain walks the player-client rotation under one semaphore
+// slot, respecting the caller's context so a cancelled request stops the
+// chain instead of continuing with context.Background().
+func runYtdlpChain(ctx context.Context, bin, id string) (*VideoDetails, error) {
+	select {
+	case ytdlpSem <- struct{}{}:
+		defer func() { <-ytdlpSem }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
 	pot := loadPotConfig()
 	pot.logStatus()
 	var lastErr error
 	for _, att := range ytdlpAttemptsFor(pot) {
-		ctx, cancel := context.WithTimeout(context.Background(), att.Timeout)
-		cmd := exec.CommandContext(ctx, bin, ytdlpArgs(pot, att, id)...)
+		if ctx.Err() != nil {
+			break
+		}
+		tmpDir, terr := ytdlpNewTmpDir()
+		if terr != nil {
+			log.Printf("ytdlp id=%s client=%s temp dir failed: %v", id, att.Name, terr)
+			return nil, fmt.Errorf("yt-dlp temp dir: %w", terr)
+		}
+		actx, acancel := context.WithTimeout(ctx, att.Timeout)
+		cmd := ytdlpCommand(actx, bin, ytdlpArgs(pot, att, id), tmpDir)
 		var stdout, stderr strings.Builder
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
 		err := cmd.Run()
-		cancel()
+		timedOut := errors.Is(actx.Err(), context.DeadlineExceeded)
+		acancel()
+		_ = os.RemoveAll(tmpDir) // even when yt-dlp was killed and left _MEI*
+
 		if err != nil {
 			msg := strings.TrimSpace(stderr.String())
 			if msg == "" {
 				msg = err.Error()
 			}
+			if ctx.Err() == context.Canceled {
+				log.Printf("ytdlp id=%s client=%s canceled by caller", id, att.Name)
+				return nil, ctx.Err()
+			}
 			cls := classifyYtdlpError(msg)
+			if timedOut && cls == ClassUnknown {
+				cls = ClassTimeout
+				// "signal: killed" alone tells nobody anything useful.
+				if msg == err.Error() {
+					if ctx.Err() == context.DeadlineExceeded {
+						msg = "request deadline reached during a yt-dlp attempt"
+					} else {
+						msg = fmt.Sprintf("yt-dlp attempt timed out after %s", att.Timeout)
+					}
+				}
+			}
 			log.Printf("ytdlp id=%s client=%s failed class=%s err=%s", id, att.Name, cls, firstLine(msg))
 			lastErr = &ClassifiedError{Class: cls, Msg: firstLine(msg)}
 			continue
@@ -390,9 +640,11 @@ func getVideoViaYtdlp(id string) (*VideoDetails, error) {
 			continue
 		}
 		d.Source = "ytdlp:" + att.Name
-		ytdlpCachePut(id, d)
 		log.Printf("ytdlp id=%s client=%s ok muxed=%d adaptive=%d", id, att.Name, len(d.Formats), len(d.Adaptive))
 		return d, nil
+	}
+	if lastErr == nil {
+		lastErr = &ClassifiedError{Class: ClassTimeout, Msg: "request budget exhausted before a yt-dlp attempt ran"}
 	}
 	return nil, lastErr
 }
