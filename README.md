@@ -94,6 +94,17 @@ without an account should play.** Resolution happens in three tiers:
    The result is parsed into the same structs as tier 1, successful
    extractions are cached in memory for 10 minutes, and the
    download-to-cache → play → dispose machinery takes over unchanged.
+   Bounds: at most `YTDLP_MAX_CONCURRENT` chains run at once (default
+   2), concurrent requests for one ID share a single in-flight chain,
+   failures are negatively cached for 2 minutes, and the caller's
+   context bounds the rotation. Every attempt runs in its own process
+   group with `TMPDIR`/`TEMP`/`TMP` pointing at a `CACHE_DIR/tmp/run-*`
+   directory on disk (never the unit's `PrivateTmp` tmpfs), which is
+   removed after the attempt even when the child was killed: the
+   official PyInstaller yt-dlp binary unpacks `_MEI*` into TMPDIR and
+   leaves it behind on a kill, which used to fill the private tmpfs,
+   spill into zram swap, and get the cgroup OOM-killed when the host's
+   hourly `swapoff` charged it back.
    **yt-dlp is a server-side runtime dependency**: install it
    alongside the service (e.g. `/usr/local/bin/yt-dlp`, the official
    standalone binary), or set `YTDLP_PATH` to its location. It is
@@ -215,7 +226,8 @@ go test ./...
 Environment: `PORT` (default `3031`, binds `127.0.0.1` only),
 `CACHE_DIR` (default `/var/cache/acreetionious`), `YTDLP_PATH`
 (yt-dlp binary for the tier-2 backstop; default: `yt-dlp` from
-PATH), `ACREETIONIOUS_FALLBACK_API` (tier-3 Invidious API fallback;
+PATH), `YTDLP_MAX_CONCURRENT` (tier-2 chain concurrency cap, default
+2, range 1–8), `ACREETIONIOUS_FALLBACK_API` (tier-3 Invidious API fallback;
 unset/OFF by default), `ACREETIONIOUS_FALLBACK_INSTANCE` (default
 `https://yewtu.be`), plus the standard `GOMEMLIMIT` if you set it
 (the systemd unit sets 48 MiB).
@@ -235,6 +247,11 @@ failure with its classification.
 
 - Install the binary to `/opt/acreetionious/acreetionious`, install
   `acreetionious.service`, `systemctl enable --now acreetionious`.
+- The unit sets `MemorySwapMax=0` (this service never swaps, so a host
+  `swapoff` cannot charge swapped pages back to its 512 MB cgroup) and
+  `OOMPolicy=continue` (a killed extraction child must not stop the
+  front-end), with `TMPDIR=/var/cache/acreetionious/tmp` as the default
+  for children.
 - nginx: point the existing `invidious.acreetionos.org` vhost's
   `proxy_pass` at `http://127.0.0.1:3031` (was the Docker-published
   Invidious port).
