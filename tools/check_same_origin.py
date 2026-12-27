@@ -33,7 +33,12 @@ for p in PAGES:
     external = []
     for u in urls:
         full = urllib.parse.urljoin(BASE, u)
-        if urllib.parse.urlparse(full).netloc != urllib.parse.urlparse(BASE).netloc:
+        parsed = urllib.parse.urlparse(full)
+        # mpv:// is a deliberate user-click external-player handoff (client-side
+        # playback fallback), not a request the page makes.
+        if parsed.scheme == "mpv":
+            continue
+        if parsed.netloc != urllib.parse.urlparse(BASE).netloc:
             external.append(u)
     bait = [b for b in BANNED if b in html]
     # description text may legitimately contain creator-typed links as

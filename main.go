@@ -72,6 +72,11 @@ main{max-width:1200px;margin:0 auto;padding:1rem}
 video{width:100%;max-height:75vh;background:#000}
 .error{background:#3a1a1a;border:1px solid #7a2a2a;padding:1rem;border-radius:8px}
 .desc{white-space:pre-wrap;background:var(--surface);padding:1rem;border-radius:8px;border:1px solid var(--border)}
+.clientlinks{color:var(--muted);font-size:.95rem;margin:1rem 0}
+.clientplay{background:var(--surface);border:1px solid var(--border);padding:1rem;border-radius:8px;margin:1rem 0}
+.clientplay iframe{width:100%;aspect-ratio:16/9;height:auto;background:#000;margin-top:.8rem;border-radius:4px}
+.linkbtn{background:none;border:0;color:var(--accent);cursor:pointer;font:inherit;padding:0;text-decoration:underline}
+.linkbtn:disabled{color:var(--muted);cursor:default;text-decoration:none}
 footer{color:var(--muted);text-align:center;padding:2rem;font-size:.85rem}
 label{display:block;margin:.6rem 0 .2rem;color:var(--muted)}select,input[type=text]{background:var(--surface);color:var(--text);border:1px solid var(--border);padding:.5rem;border-radius:4px}
 `
@@ -197,7 +202,10 @@ func handleWatch(w http.ResponseWriter, r *http.Request) {
 	d, err := GetVideo(ctx, id)
 	if err != nil {
 		log.Printf("watch id=%s FAILED: %v", id, err)
-		errorPage(w, "Video unavailable", err.Error())
+		// Server extraction is dead-ended (e.g. YouTube's IP login wall),
+		// but the visitor's own machine can still play it — keep the page
+		// watch-shaped and offer MPV / YouTube links + opt-in embed.
+		renderWatchFallback(w, r, id, err.Error())
 		return
 	}
 	log.Printf("watch id=%s ok source=%s title=%q", id, d.Source, d.Title)
@@ -267,13 +275,18 @@ window.addEventListener('beforeunload',dispose);
 		if best != nil {
 			player = fmt.Sprintf(`<video controls preload="metadata" src="/p/%s"></video><p class="error">Only adaptive formats were returned; this video track may have no audio in a plain &lt;video&gt; tag. Use an adaptive link below with a player that muxes audio+video.</p>`, tokenFor(best.URL))
 		} else {
-			errorPage(w, "No playable format", "Upstream returned formats without direct URLs (ciphered / PO-token gated).")
+			renderWatchFallback(w, r, id, "Upstream returned formats without direct URLs (ciphered / PO-token gated).")
 			return
 		}
 	} else {
-		errorPage(w, "No playable format", "Upstream returned no streaming formats.")
+		renderWatchFallback(w, r, id, "Upstream returned no streaming formats.")
 		return
 	}
+	// Client-side players stay available under the server player too:
+	// mpv uses this machine's IP + yt-dlp, and the YouTube link needs no
+	// setup. Handy when the server stream is slow or the visitor prefers
+	// their own player.
+	player += clientLinksHTML(id)
 	var rel strings.Builder
 	if len(d.Related) > 0 {
 		rel.WriteString(`<h2>Up next</h2><div class="grid">`)
@@ -288,6 +301,21 @@ window.addEventListener('beforeunload',dispose);
 	}
 	body := fmt.Sprintf(`%s<h1>%s</h1><p>%s &middot; %d views</p><div class="desc">%s</div>%s`, player, esc(d.Title), authorHTML, d.ViewCount, esc(d.Description), rel.String())
 	page(w, d.Title, body, nil)
+}
+
+// handleOut is the "Open on YouTube" click-through for client-side
+// playback. Why a redirect instead of putting a youtube.com href in the
+// page: emitted HTML stays same-origin with zero filter-bait strings (the
+// project's adblocker-proof invariant), and the visitor's browser only
+// contacts YouTube after they deliberately click through.
+func handleOut(w http.ResponseWriter, r *http.Request) {
+	id := r.URL.Query().Get("v")
+	if !validVideoID(id) {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	http.Redirect(w, r, "https://www.youtube.com/watch?v="+url.QueryEscape(id), http.StatusFound)
 }
 
 func handleChannel(w http.ResponseWriter, r *http.Request) {
@@ -745,6 +773,7 @@ func main() {
 	mux.HandleFunc("/", handleHome)
 	mux.HandleFunc("/search", handleSearch)
 	mux.HandleFunc("/watch", handleWatch)
+	mux.HandleFunc("/out", handleOut)
 	mux.HandleFunc("/channel/", handleChannel)
 	mux.HandleFunc("/playlist", handlePlaylist)
 	mux.HandleFunc("/preferences", handlePreferences)
